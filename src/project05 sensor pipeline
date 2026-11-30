@@ -1,0 +1,96 @@
+"""Project 05 - 센서 파이프라인 시뮬레이션 (하드웨어·시리얼 없이 동작)
+COBS 프레이밍 + CRC-16/CCITT-FALSE + Sequence 누락 검출 + 링 버퍼 + 이상치 후보 + 1차원 칼만 필터.
+요구: 표준 라이브러리 + numpy
+"""
+import struct, random
+from collections import deque
+import numpy as np
+
+def crc16_ccitt(data: bytes, crc=0xFFFF):
+    for b in data:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+def cobs_encode(data: bytes) -> bytes:
+    out = bytearray(); block = bytearray()
+    for b in data:
+        if b == 0:
+            out.append(len(block) + 1); out += block; block.clear()
+        else:
+            block.append(b)
+            if len(block) == 254:
+                out.append(255); out += block; block.clear()
+    out.append(len(block) + 1); out += block
+    return bytes(out)
+
+def cobs_decode(data: bytes) -> bytes:
+    out = bytearray(); i = 0
+    while i < len(data):
+        code = data[i]
+        if code == 0 or i + code > len(data):
+            raise ValueError("invalid COBS")
+        out += data[i + 1:i + code]; i += code
+        if code < 255 and i < len(data):
+            out.append(0)
+    return bytes(out)
+
+HEADER = 0xA5
+def make_packet(seq, ts_ms, vals):
+    body = struct.pack("<BHI3f", HEADER, seq & 0xFFFF, ts_ms, *vals)
+    body += struct.pack("<H", crc16_ccitt(body))
+    return cobs_encode(body) + b"\x00"
+
+def parse_packet(frame: bytes):
+    raw = cobs_decode(frame)
+    if len(raw) != 21 or raw[0] != HEADER:
+        raise ValueError("bad length/header")
+    if crc16_ccitt(raw[:-2]) != struct.unpack("<H", raw[-2:])[0]:
+        raise ValueError("crc mismatch")
+    _, seq, ts, a, b, c = struct.unpack("<BHI3f", raw[:-2])
+    return seq, ts, (a, b, c)
+
+class Kalman1D:
+    def __init__(self, q=1e-3, r=0.25):
+        self.x, self.p, self.q, self.r = None, 1.0, q, r
+    def update(self, z):
+        if self.x is None: self.x = z
+        self.p += self.q
+        k = self.p / (self.p + self.r)
+        self.x += k * (z - self.x); self.p *= (1 - k)
+        return self.x
+
+def zscore_flags(buf, z, thr=3.0):
+    a = np.asarray(buf)
+    return a.size > 10 and a.std() > 0 and abs(z - a.mean()) / a.std() > thr
+
+if __name__ == "__main__":
+    random.seed(1); np.random.seed(1)
+    stream = bytearray(); true = []; clean = []
+    for seq in range(500):
+        t = seq * 0.02
+        vals = (24.5 + 0.5 * np.sin(t / 3) + np.random.normal(0, 0.15), 320 + np.random.normal(0, 2), 1.25 + np.random.normal(0, 0.01))
+        true.append(vals)                                                  # 잡음 포함 전의 값이 아니라 잡음 제거 기준값 별도 저장
+        clean.append(24.5 + 0.5 * np.sin(t / 3))
+        if seq in (100, 250): vals = (vals[0] + 15, vals[1], vals[2])   # 스파이크 주입
+        pkt = bytearray(make_packet(seq, int(t * 1000), vals))
+        if seq % 97 == 5: pkt[6] ^= 0xFF                                  # 비트 손상 주입
+        if seq in (300, 301): continue                                     # 패킷 손실 주입
+        stream += pkt
+    ring = deque(maxlen=100); kf = Kalman1D()
+    ok = bad = lost = flagged = 0; last = None; err_raw = []; err_kf = []
+    for frame in bytes(stream).split(b"\x00"):
+        if not frame: continue
+        try:
+            seq, ts, v = parse_packet(frame)
+        except ValueError:
+            bad += 1; continue
+        if last is not None and seq != last + 1: lost += seq - last - 1
+        last = seq; ok += 1
+        if zscore_flags(ring, v[0]): flagged += 1
+        ring.append(v[0]); f = kf.update(v[0])
+        t_ref = clean[seq]
+        err_raw.append(abs(v[0] - t_ref)); err_kf.append(abs(f - t_ref))
+    print(f"수신 정상 {ok}, CRC/형식 오류 폐기 {bad}, Sequence 누락 추정 {lost} (주입한 손실 2 + 손상 폐기분), 이상치 후보 {flagged}")
+    print(f"온도 채널 |오차| 평균 (참값 대비, 가상): 원시 {np.mean(err_raw):.3f} → 칼만 {np.mean(err_kf):.3f}")
